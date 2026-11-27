@@ -81,6 +81,22 @@ def checkin(token: str, device_id: str) -> dict:
         return {"http": status, "body": {"raw": text}}
 
 
+def get_status(token: str, device_id: str) -> dict:
+    """查询签到状态，取服务器真实的 checked_in / credits（claim 响应不含积分字段）。"""
+    headers = {
+        "Authorization": "Cloud-IDE-JWT " + token,
+        "X-User-Region": "cn",
+        "x-device-id": device_id,
+        "Content-Type": "application/json",
+        "User-Agent": "TraeCheckin/1.0",
+    }
+    status, text = _post("/trae/api/v2/ug/checkin_credits/status", headers, "{}")
+    try:
+        return {"http": status, "body": json.loads(text)}
+    except json.JSONDecodeError:
+        return {"http": status, "body": {"raw": text}}
+
+
 def notify_feishu(webhook, text):
     """向飞书机器人推送一条文本消息；webhook 为空则跳过。返回 HTTP 状态码，失败返回 None。"""
     if not webhook:
@@ -152,14 +168,34 @@ def main():
                 result = checkin(token, device_id)
                 body = result["body"]
                 code = body.get("code", -1)
-            checked = body.get("checked_in", False)
-            ok = (result["http"] == 200) and (code == 0 or checked)
-            credits = body.get("credits", 0)
+            # claim 响应只有 {"code":0,"message":"success"}，不含积分字段。
+            # 真正是否到账要看 status 接口的 checked_in 与 credits。
+            st = {"http": -1, "body": {}}
+            try:
+                st = get_status(token, device_id)
+            except Exception as se:
+                print("[%s] status 查询异常：%s" % (name, se))
+            st_body = st["body"]
+            checked = bool(st_body.get("checked_in", False))
+            credits = st_body.get("credits", 0)
+            try:
+                credits_num = float(credits)
+            except (TypeError, ValueError):
+                credits_num = 0.0
+            # 只有 claim 成功(HTTP 200 且 code=0) 且 status 确认 checked_in 且 credits>0 才算真到账
+            ok = (result["http"] == 200) and (code == 0) and checked and (credits_num > 0)
             if ok:
                 print("[%s] 签到成功，本次获得：%s 积分" % (name, credits))
                 ok_names.append(name)
             else:
-                reason = body.get("message") or ("HTTP %s" % result["http"])
+                if result["http"] != 200 or code != 0:
+                    reason = body.get("message") or ("HTTP %s" % result["http"])
+                elif st.get("http") != 200:
+                    reason = "status 查询 HTTP %s" % st.get("http")
+                elif not checked:
+                    reason = "status 显示未签到(checked_in=false)，claim 未真正到账"
+                else:
+                    reason = "status 显示积分未增加(credits=%s)" % credits
                 print("[%s] 签到失败：%s" % (name, reason))
                 fail_names.append(name)
                 all_ok = False
